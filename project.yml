@@ -29,7 +29,7 @@ packages:
     path: Core
   PermissionFlow:
     url: https://github.com/jaywcjlove/PermissionFlow
-    revision: a3ba66315b757d7f5e5893d0f4ff5df8cf93f9ea
+    revision: 64ccfc2acb9585681cdb30281d9dd057f39e027f # v3.1.0
 targets:
   Summond:
     type: application
