@@ -84,8 +84,8 @@ Menu bar login item embedded at
 
 SwiftPM library shared by all targets. It contains the configuration model,
 JSON file store, binding compiler, XPC protocol/codecs, status mapping,
-event engine, app-opening runtime, Dock menu integration, and Space-moving
-runtime.
+event engine, app-opening runtime, Dock menu integration, and the workspace
+backends (native Spaces, Spaceman).
 
 ## Configuration Data Flow
 
@@ -133,17 +133,63 @@ the remaining bindings stay active.
 `launch` performs a normal app launch or activation through `NSWorkspace`.
 
 **New Window** (Swift `.newWindow`, stored `new_window`) checks whether the app
-already has a window on the current Space using runtime-resolved private SkyLight
-queries. If the app is running but has no window on the current Space (including
-an app with no windows at all), the runtime asks the Dock accessibility menu for
-**New Window**, waits for a new current-Space window, and activates the app.
-Failures are logged and are non-fatal.
+already has a window in the current workspace. If the app is running but has
+none there (including an app with no windows at all), the runtime asks the Dock
+accessibility menu for **New Window**, waits for a window in the current
+workspace, focuses it, and activates the app. Failures are logged and are
+non-fatal.
 
-`move` checks for current-Space windows first. If windows exist on another
-Space, it moves them to the current Space and activates the app. Moving relies
-on private SkyLight functions resolved at runtime. On supported macOS 26+
-systems, Summond uses the bridged window-management operation that does not
-require disabling SIP.
+`move` checks for current-workspace windows first. If the app has windows
+elsewhere, it asks the workspace backend to move them, waits for one to arrive,
+focuses it, and activates the app.
+
+### Workspace Backends
+
+`MacOSAppRuntime` owns the decision flow above. What "the current workspace"
+means, and how windows move into it, comes from a `WorkspaceBackend`:
+
+```
+shortcut (new_window / move)
+  → WorkspaceBackendSelector.currentBackend()
+      first WindowManagerWorkspaceBackend whose state() is .managing
+      a manager in state .unresponsive fails the request
+      otherwise NativeSpacesBackend
+  → windowsInCurrentWorkspace / moveToCurrentWorkspace / focus
+```
+
+The backend is chosen on every request, so starting, pausing, or quitting a
+window manager takes effect on the next shortcut without restarting the agent.
+A window manager that is running but does not answer its state query
+(`.unresponsive`) fails the request with "<manager> did not respond" instead of
+falling back: native Spaces would count its hidden-workspace windows as here.
+
+- `NativeSpacesBackend`: the current workspace is the active Space of the
+  display that owns the menu bar. Membership and moving use private SkyLight
+  functions resolved at runtime (`SpaceMover`); on supported macOS 26+ systems
+  the bridged window-management move does not require disabling SIP. Focusing
+  is a no-op because activation already prefers the active Space's windows.
+  Window managers built on native Spaces (yabai, Amethyst) use this backend.
+- `SpacemanBackend`: [Spaceman](https://github.com/anomalyco/spaceman) keeps one
+  Space per display and parks hidden workspaces' windows off-screen. Summond
+  talks to its control socket
+  (`~/Library/Application Support/Spaceman/control.sock`, the protocol behind
+  `spaceman ctl`): `status` (managing only while `mode` is `automatic`; paused
+  Spaceman has restored every window; a refused connection means it is not
+  running, while a timeout or malformed reply is unresponsive), `debug` (display frames, their shown
+  workspace, and the focused window), `move-app BUNDLE_ID WORKSPACE`, and
+  `switch-target WORKSPACE --window ID`. A window is in the current workspace
+  when the window server shows it on screen (or its app is hidden with Cmd-H,
+  which keeps frames but drops windows from the screen) with its center on the
+  current display: the display showing Spaceman's focused window, else the one
+  nearest the pointer. Geometry is used instead of Spaceman's workspace numbers
+  because `per_display_workspaces` reports the same number on every display.
+  Focusing goes through Spaceman (and waits for it) so activation does not
+  follow the app's key window to a hidden workspace. Only the decoded fields
+  are relied on; anything else in `debug` may change freely.
+
+Adding another window manager with virtual workspaces (such as AeroSpace) means
+adding one `WindowManagerWorkspaceBackend` and listing it in `MacOSAppRuntime`;
+the decision flow and its tests do not change.
 
 ## Concurrency Model
 

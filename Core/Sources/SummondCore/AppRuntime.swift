@@ -29,9 +29,12 @@ public protocol AppRuntime: Sendable {
 public struct RunningApplicationState: Sendable, Equatable {
   public let processID: pid_t
   public let isTerminated: Bool
+  /// Hidden with Cmd-H: its windows keep their frames but are not on screen.
+  public let isHidden: Bool
 
-  public init(processID: pid_t, isTerminated: Bool) {
+  public init(processID: pid_t, isTerminated: Bool, isHidden: Bool = false) {
     self.processID = processID
     self.isTerminated = isTerminated
+    self.isHidden = isHidden
   }
 }

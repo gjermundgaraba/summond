@@ -23,6 +23,7 @@ public enum SummondLoggers {
   public static let engine = Logger(subsystem: subsystem, category: "engine")
   public static let opener = Logger(subsystem: subsystem, category: "opener")
   public static let spaces = Logger(subsystem: subsystem, category: "spaces")
+  public static let workspaces = Logger(subsystem: subsystem, category: "workspaces")
   public static let agent = Logger(subsystem: subsystem, category: "agent")
   public static let xpc = Logger(subsystem: subsystem, category: "xpc")
 }
