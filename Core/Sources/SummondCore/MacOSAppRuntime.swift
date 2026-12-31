@@ -90,19 +90,20 @@ public struct MacOSAppRuntime: AppRuntime {
     switch mode {
     case .launch:
       return await launch(identity)
-    case .newWindow:
-      return await openInCurrentWorkspace(identity, backend: await currentBackend())
-    case .move:
-      return await moveToCurrentWorkspace(identity, backend: await currentBackend())
+    case .newWindow, .move:
+      let backend: any WorkspaceBackend
+      do {
+        backend = try await workspaces.currentBackend()
+      } catch {
+        return .failed(reason: "\(error.windowManager) did not respond")
+      }
+      if verboseLogging.isEnabled {
+        logger.debug("[runtime] using '\(backend.name, privacy: .public)' workspaces")
+      }
+      return mode == .newWindow
+        ? await openInCurrentWorkspace(identity, backend: backend)
+        : await moveToCurrentWorkspace(identity, backend: backend)
     }
-  }
-
-  private func currentBackend() async -> any WorkspaceBackend {
-    let backend = await workspaces.currentBackend()
-    if verboseLogging.isEnabled {
-      logger.debug("[runtime] using '\(backend.name, privacy: .public)' workspaces")
-    }
-    return backend
   }
 
   private func openInCurrentWorkspace(
@@ -194,6 +195,7 @@ public struct MacOSAppRuntime: AppRuntime {
     AppWindows(
       bundleIdentifier: identity.bundleIdentifier,
       processID: app.processID,
+      isHidden: app.isHidden,
       windows: system.windows(processID: app.processID)
     )
   }
@@ -270,7 +272,8 @@ struct LiveMacOSAppRuntimeSystem: MacOSAppRuntimeSystem {
 
     return RunningApplicationState(
       processID: app.processIdentifier,
-      isTerminated: app.isTerminated
+      isTerminated: app.isTerminated,
+      isHidden: app.isHidden
     )
   }
 

@@ -274,6 +274,22 @@ struct MacOSAppRuntimeTests {
     #expect(system.activatedProcessIDs().isEmpty)
   }
 
+  @Test(
+    "New-window and move modes act on nothing when the window manager does not respond",
+    arguments: [AppOpenMode.newWindow, .move])
+  func unresponsiveWindowManagerFailsRequest(mode: AppOpenMode) async {
+    system.setRunningApp(processID: 42)
+    system.setWindowIDs([7], for: 42)
+    workspace.setUnavailable(true)
+
+    let result = await runtime.open(identity: makeIdentity(), mode: mode)
+
+    #expect(result == .failed(reason: "test did not respond"))
+    #expect(system.newWindowRequests().isEmpty)
+    #expect(workspace.moveRequests().isEmpty)
+    #expect(system.activatedProcessIDs().isEmpty)
+  }
+
   @Test("Move mode launches when the app is running without windows")
   func moveLaunchesWhenAppHasNoWindows() async {
     system.setRunningApp(processID: 42)
@@ -329,41 +345,53 @@ struct MacOSAppRuntimeTests {
 struct WorkspaceBackendSelectorTests {
   final class TestWindowManager: @unchecked Sendable, WindowManagerWorkspaceBackend {
     let name: String
-    let managing: Bool
+    let managementState: WindowManagerState
 
-    init(name: String, managing: Bool) {
+    init(name: String, state: WindowManagerState) {
       self.name = name
-      self.managing = managing
+      self.managementState = state
     }
 
-    func isManagingWindows() async -> Bool { managing }
+    func state() async -> WindowManagerState { managementState }
     func windowsInCurrentWorkspace(of app: AppWindows) async -> [AppWindow]? { [] }
     func moveToCurrentWorkspace(_ app: AppWindows) async -> Bool { false }
     func focus(_ window: AppWindow) async -> Bool { false }
   }
 
   @Test("Uses the first window manager that is managing windows")
-  func usesFirstManagingWindowManager() async {
+  func usesFirstManagingWindowManager() async throws {
     let selector = WorkspaceBackendSelector(
       fallback: TestWorkspaceBackend(),
       windowManagers: [
-        TestWindowManager(name: "idle", managing: false),
-        TestWindowManager(name: "active", managing: true),
-        TestWindowManager(name: "later", managing: true),
+        TestWindowManager(name: "idle", state: .inactive),
+        TestWindowManager(name: "active", state: .managing),
+        TestWindowManager(name: "later", state: .managing),
       ]
     )
 
-    #expect(await selector.currentBackend().name == "active")
+    #expect(try await selector.currentBackend().name == "active")
   }
 
   @Test("Falls back to native Spaces when no window manager is managing windows")
-  func fallsBackWhenNoWindowManagerIsActive() async {
+  func fallsBackWhenNoWindowManagerIsActive() async throws {
     let selector = WorkspaceBackendSelector(
       fallback: TestWorkspaceBackend(),
-      windowManagers: [TestWindowManager(name: "paused", managing: false)]
+      windowManagers: [TestWindowManager(name: "paused", state: .inactive)]
     )
 
-    #expect(await selector.currentBackend().name == "test")
+    #expect(try await selector.currentBackend().name == "test")
+  }
+
+  @Test("An unresponsive window manager fails selection instead of falling back")
+  func unresponsiveWindowManagerFailsSelection() async {
+    let selector = WorkspaceBackendSelector(
+      fallback: TestWorkspaceBackend(),
+      windowManagers: [TestWindowManager(name: "spaceman", state: .unresponsive)]
+    )
+
+    await #expect(throws: WorkspaceBackendUnavailable(windowManager: "spaceman")) {
+      try await selector.currentBackend()
+    }
   }
 }
 

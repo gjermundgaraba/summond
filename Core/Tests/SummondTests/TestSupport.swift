@@ -200,6 +200,7 @@ final class TestWorkspaceBackend: @unchecked Sendable, WorkspaceBackend, Workspa
   private var focusSuccess = true
   private var moveRequestLog: [[CGWindowID]] = []
   private var focusRequestLog: [CGWindowID] = []
+  private var unavailable = false
 
   func setInView(_ answers: [CGWindowID]?...) {
     lock.withLock {
@@ -214,14 +215,24 @@ final class TestWorkspaceBackend: @unchecked Sendable, WorkspaceBackend, Workspa
     }
   }
 
+  /// Makes backend selection fail as if a window manager did not respond.
+  func setUnavailable(_ value: Bool) {
+    lock.withLock {
+      unavailable = value
+    }
+  }
+
   func setFocusSuccess(_ value: Bool) {
     lock.withLock {
       focusSuccess = value
     }
   }
 
-  func currentBackend() async -> any WorkspaceBackend {
-    self
+  func currentBackend() async throws(WorkspaceBackendUnavailable) -> any WorkspaceBackend {
+    if lock.withLock({ unavailable }) {
+      throw WorkspaceBackendUnavailable(windowManager: "test")
+    }
+    return self
   }
 
   func windowsInCurrentWorkspace(of app: AppWindows) async -> [AppWindow]? {

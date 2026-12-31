@@ -11,6 +11,8 @@ import OSLog
 /// workspace numbers: with `per_display_workspaces`, Spaceman reports the
 /// same number for each display's workspace, while a window's position always
 /// says which display shows it, and parked windows sit off every display.
+/// A hidden (Cmd-H) app's windows count when their frames say they are here,
+/// even though the window server reports them off-screen.
 /// Spaceman is asked only to move and focus windows, and which workspace each
 /// display shows.
 struct SpacemanBackend: WindowManagerWorkspaceBackend {
@@ -53,19 +55,28 @@ struct SpacemanBackend: WindowManagerWorkspaceBackend {
     )
   }
 
-  func isManagingWindows() async -> Bool {
-    guard case .success(let payload) = await control.send("status") else {
-      return false
+  func state() async -> WindowManagerState {
+    let payload: String
+    switch await control.send("status") {
+    case .success(let reply):
+      payload = reply
+    case .failure(.unavailable):
+      // Nothing accepts connections on the socket: Spaceman is not running.
+      return .inactive
+    case .failure(let error):
+      logger.warning(
+        "[spaceman] status request failed: \(String(describing: error), privacy: .public)")
+      return .unresponsive
     }
 
     guard let status = try? JSONDecoder().decode(SpacemanStatus.self, from: Data(payload.utf8))
     else {
       logger.warning("[spaceman] could not decode status reply")
-      return false
+      return .unresponsive
     }
 
     // Paused Spaceman restores every parked window and leaves layout to macOS.
-    return status.mode == SpacemanStatus.managingMode
+    return status.mode == SpacemanStatus.managingMode ? .managing : .inactive
   }
 
   func windowsInCurrentWorkspace(of app: AppWindows) async -> [AppWindow]? {
@@ -73,7 +84,11 @@ struct SpacemanBackend: WindowManagerWorkspaceBackend {
       return nil
     }
 
-    let inView = app.windows.filter { $0.isOnScreen && display.frame.contains($0.frame.center) }
+    // Parked windows sit off every display; windows on other Spaces are off
+    // screen unless the app is merely hidden.
+    let inView = app.windows.filter {
+      ($0.isOnScreen || app.isHidden) && display.frame.contains($0.frame.center)
+    }
     // Prefer the window Spaceman already focuses; otherwise keep the window
     // server's front-to-back order.
     guard let focusedID = state.focused?.windowID,

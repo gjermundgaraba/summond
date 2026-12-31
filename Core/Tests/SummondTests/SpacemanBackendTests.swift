@@ -79,8 +79,10 @@ struct SpacemanBackendTests {
     )
   }
 
-  func app(_ windows: AppWindow...) -> AppWindows {
-    AppWindows(bundleIdentifier: "com.mitchellh.ghostty", processID: 42, windows: windows)
+  func app(_ windows: AppWindow..., isHidden: Bool = false) -> AppWindows {
+    AppWindows(
+      bundleIdentifier: "com.mitchellh.ghostty", processID: 42, isHidden: isHidden,
+      windows: windows)
   }
 
   @Test("Manages windows only while Spaceman is tiling automatically")
@@ -91,16 +93,27 @@ struct SpacemanBackendTests {
       to: "status",
       with: .success(
         #"{"active_workspaces":[2],"busy":false,"last_error":null,"mode":"automatic"}"#))
-    #expect(await backend.isManagingWindows())
+    #expect(await backend.state() == .managing)
 
     control.reply(to: "status", with: .success(#"{"mode":"paused","busy":false}"#))
-    #expect(!(await backend.isManagingWindows()))
+    #expect(await backend.state() == .inactive)
 
     control.reply(to: "status", with: .failure(.unavailable))
-    #expect(!(await backend.isManagingWindows()))
+    #expect(await backend.state() == .inactive)
+  }
+
+  @Test("A running Spaceman that answers badly is unresponsive, not inactive")
+  func badStatusRepliesAreUnresponsive() async {
+    let backend = makeBackend()
+
+    control.reply(to: "status", with: .failure(.invalidResponse))
+    #expect(await backend.state() == .unresponsive)
+
+    control.reply(to: "status", with: .failure(.rejected("busy")))
+    #expect(await backend.state() == .unresponsive)
 
     control.reply(to: "status", with: .success("not json"))
-    #expect(!(await backend.isManagingWindows()))
+    #expect(await backend.state() == .unresponsive)
   }
 
   @Test("Decodes numbered and named workspaces and ignores unrelated fields")
@@ -128,6 +141,20 @@ struct SpacemanBackendTests {
       id: 13, frame: CGRect(x: 2200, y: 100, width: 800, height: 600), isOnScreen: false)
 
     let inView = await backend.windowsInCurrentWorkspace(of: app(left, right, parked, otherSpace))
+
+    #expect(inView?.map(\.id) == [11])
+  }
+
+  @Test("A hidden app's windows count when their frames are on the current display")
+  func hiddenAppWindowsCount() async {
+    control.setDebug(spacemanDebugJSON(focusedWindow: 1))
+    let backend = makeBackend()
+    let here = AppWindow(
+      id: 11, frame: CGRect(x: 2200, y: 100, width: 800, height: 600), isOnScreen: false)
+    let parked = AppWindow(
+      id: 12, frame: CGRect(x: 3499, y: 1029, width: 800, height: 600), isOnScreen: false)
+
+    let inView = await backend.windowsInCurrentWorkspace(of: app(here, parked, isHidden: true))
 
     #expect(inView?.map(\.id) == [11])
   }

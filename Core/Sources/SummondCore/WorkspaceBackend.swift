@@ -9,7 +9,8 @@ struct AppWindow: Sendable, Equatable {
   let frame: CGRect
   /// Whether the window server draws the window on a Space currently shown on
   /// some display. False for windows on other Spaces, minimized windows, and
-  /// hidden apps; true for windows a window manager parked off-screen.
+  /// hidden apps (whose windows keep their frames); true for windows a window
+  /// manager parked off-screen.
   let isOnScreen: Bool
 }
 
@@ -17,6 +18,8 @@ struct AppWindow: Sendable, Equatable {
 struct AppWindows: Sendable, Equatable {
   let bundleIdentifier: String
   let processID: pid_t
+  /// Hidden with Cmd-H. Activating the app unhides it.
+  let isHidden: Bool
   let windows: [AppWindow]
 }
 
@@ -45,17 +48,33 @@ protocol WorkspaceBackend: Sendable {
   func focus(_ window: AppWindow) async -> Bool
 }
 
+/// A window manager that is running but did not answer well enough to tell
+/// whether it is managing windows. Falling back to native Spaces then would
+/// count its hidden-workspace windows as here, so the request fails instead.
+struct WorkspaceBackendUnavailable: Error, Equatable, Sendable {
+  let windowManager: String
+}
+
 /// Supplies the backend to use for one app-open request.
 protocol WorkspaceBackendSource: Sendable {
-  func currentBackend() async -> any WorkspaceBackend
+  func currentBackend() async throws(WorkspaceBackendUnavailable) -> any WorkspaceBackend
+}
+
+/// Whether a window manager currently replaces Spaces with its own workspaces.
+enum WindowManagerState: Sendable, Equatable {
+  /// Running and managing windows: its backend decides what "here" means.
+  case managing
+  /// Not running, or running without managing windows (for example paused).
+  case inactive
+  /// Running, but it did not answer the state query usefully.
+  case unresponsive
 }
 
 /// A third-party window manager that replaces Spaces with its own workspaces
 /// while it runs.
 protocol WindowManagerWorkspaceBackend: WorkspaceBackend {
-  /// Whether the window manager is running and currently managing windows.
   /// Cheap enough to ask on every shortcut press.
-  func isManagingWindows() async -> Bool
+  func state() async -> WindowManagerState
 }
 
 /// Chooses per request so starting, pausing, or quitting a window manager
@@ -72,9 +91,16 @@ struct WorkspaceBackendSelector: WorkspaceBackendSource {
     self.windowManagers = windowManagers
   }
 
-  func currentBackend() async -> any WorkspaceBackend {
-    for windowManager in windowManagers where await windowManager.isManagingWindows() {
-      return windowManager
+  func currentBackend() async throws(WorkspaceBackendUnavailable) -> any WorkspaceBackend {
+    for windowManager in windowManagers {
+      switch await windowManager.state() {
+      case .managing:
+        return windowManager
+      case .unresponsive:
+        throw WorkspaceBackendUnavailable(windowManager: windowManager.name)
+      case .inactive:
+        continue
+      }
     }
     return fallback
   }

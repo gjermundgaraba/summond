@@ -151,13 +151,17 @@ means, and how windows move into it, comes from a `WorkspaceBackend`:
 ```
 shortcut (new_window / move)
   → WorkspaceBackendSelector.currentBackend()
-      first WindowManagerWorkspaceBackend whose isManagingWindows() is true
+      first WindowManagerWorkspaceBackend whose state() is .managing
+      a manager in state .unresponsive fails the request
       otherwise NativeSpacesBackend
   → windowsInCurrentWorkspace / moveToCurrentWorkspace / focus
 ```
 
 The backend is chosen on every request, so starting, pausing, or quitting a
 window manager takes effect on the next shortcut without restarting the agent.
+A window manager that is running but does not answer its state query
+(`.unresponsive`) fails the request with "<manager> did not respond" instead of
+falling back: native Spaces would count its hidden-workspace windows as here.
 
 - `NativeSpacesBackend`: the current workspace is the active Space of the
   display that owns the menu bar. Membership and moving use private SkyLight
@@ -170,10 +174,12 @@ window manager takes effect on the next shortcut without restarting the agent.
   talks to its control socket
   (`~/Library/Application Support/Spaceman/control.sock`, the protocol behind
   `spaceman ctl`): `status` (managing only while `mode` is `automatic`; paused
-  Spaceman has restored every window), `debug` (display frames, their shown
+  Spaceman has restored every window; a refused connection means it is not
+  running, while a timeout or malformed reply is unresponsive), `debug` (display frames, their shown
   workspace, and the focused window), `move-app BUNDLE_ID WORKSPACE`, and
   `switch-target WORKSPACE --window ID`. A window is in the current workspace
-  when the window server shows it on the current Space with its center on the
+  when the window server shows it on screen (or its app is hidden with Cmd-H,
+  which keeps frames but drops windows from the screen) with its center on the
   current display: the display showing Spaceman's focused window, else the one
   nearest the pointer. Geometry is used instead of Spaceman's workspace numbers
   because `per_display_workspaces` reports the same number on every display.
