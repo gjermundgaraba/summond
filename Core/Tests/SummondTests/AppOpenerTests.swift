@@ -62,11 +62,15 @@ struct AppOpenerTests {
 
 @Suite("macOS app runtime")
 struct MacOSAppRuntimeTests {
+  let system = TestMacOSAppRuntimeSystem()
+  let workspace = TestWorkspaceBackend()
+
+  var runtime: MacOSAppRuntime {
+    MacOSAppRuntime(system: system, workspaces: workspace)
+  }
+
   @Test("Launch mode launches the app")
   func launchModeLaunchesTheApp() async {
-    let system = TestMacOSAppRuntimeSystem()
-    let runtime = MacOSAppRuntime(system: system)
-
     let result = await runtime.open(identity: makeIdentity(), mode: .launch)
 
     #expect(result == .launched)
@@ -75,28 +79,26 @@ struct MacOSAppRuntimeTests {
     #expect(system.activatedProcessIDs().isEmpty)
   }
 
-  @Test("New-window mode activates an existing window without opening a new one")
+  @Test("New-window mode focuses a window in the current workspace without opening a new one")
   func newWindowActivatesExistingWindow() async {
-    let system = TestMacOSAppRuntimeSystem()
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: true)
-    let runtime = MacOSAppRuntime(system: system)
+    system.setWindowIDs([7, 8], for: 42)
+    workspace.setInView([8])
 
     let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
 
     #expect(result == .activatedExistingWindow)
     #expect(system.launchRequests().isEmpty)
     #expect(system.newWindowRequests().isEmpty)
+    #expect(workspace.focusRequests() == [8])
     #expect(system.activatedProcessIDs() == [42])
   }
 
   @Test("New-window mode fails when activating an existing window fails")
   func newWindowFailsWhenExistingWindowActivationFails() async {
-    let system = TestMacOSAppRuntimeSystem()
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: true)
+    workspace.setInView([7])
     system.setActivationSuccess(false)
-    let runtime = MacOSAppRuntime(system: system)
 
     let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
 
@@ -106,30 +108,64 @@ struct MacOSAppRuntimeTests {
     #expect(system.activatedProcessIDs() == [42])
   }
 
-  @Test("New-window mode requests a new window for a running app off the current space")
-  func newWindowRequestsNewWindowWhenNeeded() async {
-    let system = TestMacOSAppRuntimeSystem()
+  @Test("New-window mode still activates when the workspace cannot focus the window")
+  func newWindowActivatesWhenFocusFails() async {
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: false)
-    system.setWaitForWindow(processID: 42, result: true)
-    let runtime = MacOSAppRuntime(system: system)
+    workspace.setInView([7])
+    workspace.setFocusSuccess(false)
+
+    let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
+
+    #expect(result == .activatedExistingWindow)
+    #expect(workspace.focusRequests() == [7])
+    #expect(system.activatedProcessIDs() == [42])
+  }
+
+  @Test("New-window mode opens nothing when the current workspace cannot be read")
+  func newWindowFailsWhenWorkspaceIsUnknown() async {
+    system.setRunningApp(processID: 42)
+    system.setWindowIDs([7], for: 42)
+    workspace.setInView(nil)
+
+    let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
+
+    #expect(result == .failed(reason: "could not determine the current workspace"))
+    #expect(system.newWindowRequests().isEmpty)
+    #expect(system.activatedProcessIDs().isEmpty)
+  }
+
+  @Test("New-window mode keeps waiting through an unreadable workspace")
+  func newWindowWaitsThroughUnknownWorkspace() async {
+    system.setRunningApp(processID: 42)
+    workspace.setInView([], nil, [9])
+
+    let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
+
+    #expect(result == .openedNewWindow)
+    #expect(workspace.focusRequests() == [9])
+  }
+
+  @Test("New-window mode opens a window when the app has none in the current workspace")
+  func newWindowRequestsNewWindowWhenNeeded() async {
+    system.setRunningApp(processID: 42)
+    system.setWindowIDs([7], for: 42)
+    workspace.setInView([], [], [9])
 
     let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
 
     #expect(result == .openedNewWindow)
     #expect(system.launchRequests().isEmpty)
     #expect(system.newWindowRequests() == ["com.apple.safari"])
+    #expect(system.sleeps() == 1)
+    #expect(workspace.focusRequests() == [9])
     #expect(system.activatedProcessIDs() == [42])
   }
 
   @Test("New-window mode fails when activation after opening a new window fails")
   func newWindowFailsWhenNewWindowActivationFails() async {
-    let system = TestMacOSAppRuntimeSystem()
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: false)
-    system.setWaitForWindow(processID: 42, result: true)
+    workspace.setInView([], [9])
     system.setActivationSuccess(false)
-    let runtime = MacOSAppRuntime(system: system)
 
     let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
 
@@ -141,9 +177,6 @@ struct MacOSAppRuntimeTests {
 
   @Test("New-window mode launches when the app is not running")
   func newWindowLaunchesWhenAppIsNotRunning() async {
-    let system = TestMacOSAppRuntimeSystem()
-    let runtime = MacOSAppRuntime(system: system)
-
     let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
 
     #expect(result == .launched)
@@ -151,18 +184,26 @@ struct MacOSAppRuntimeTests {
     #expect(system.newWindowRequests().isEmpty)
   }
 
+  @Test("New-window mode fails when the Dock menu cannot open a window")
+  func newWindowFailsWhenDockMenuFails() async {
+    system.setRunningApp(processID: 42)
+    system.setOpenNewWindowSuccess(false)
+
+    let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
+
+    #expect(result == .failed(reason: "dock menu failed"))
+    #expect(system.activatedProcessIDs().isEmpty)
+  }
+
   @Test("New-window mode fails when a new window never appears")
   func newWindowFailsWhenNewWindowDoesNotAppear() async {
-    let system = TestMacOSAppRuntimeSystem()
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: false)
-    system.setWaitForWindow(processID: 42, result: false)
-    let runtime = MacOSAppRuntime(system: system)
 
     let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
 
     #expect(result == .failed(reason: "new window did not appear on current space"))
     #expect(system.newWindowRequests() == ["com.apple.safari"])
+    #expect(system.sleeps() == 30)
     #expect(system.activatedProcessIDs().isEmpty)
   }
 
@@ -170,11 +211,8 @@ struct MacOSAppRuntimeTests {
   func newWindowFailsWhenWaitIsCancelled() async {
     struct WaitCancelled: Error {}
 
-    let system = TestMacOSAppRuntimeSystem()
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: false)
-    system.setWaitForWindow(processID: 42, error: WaitCancelled())
-    let runtime = MacOSAppRuntime(system: system)
+    system.setSleepError(WaitCancelled())
 
     let result = await runtime.open(identity: makeIdentity(), mode: .newWindow)
 
@@ -185,93 +223,147 @@ struct MacOSAppRuntimeTests {
 
   @Test("Move mode launches when the app is not running")
   func moveLaunchesWhenAppIsNotRunning() async {
-    let system = TestMacOSAppRuntimeSystem()
-    let runtime = MacOSAppRuntime(system: system)
-
     let result = await runtime.open(identity: makeIdentity(), mode: .move)
 
     #expect(result == .launched)
     #expect(system.launchRequests() == ["com.apple.safari"])
-    #expect(system.moveRequests().isEmpty)
+    #expect(workspace.moveRequests().isEmpty)
   }
 
-  @Test("Move mode activates an existing window on the current space without moving anything")
-  func moveActivatesExistingWindowOnCurrentSpace() async {
-    let system = TestMacOSAppRuntimeSystem()
+  @Test("Move mode focuses a window in the current workspace without moving anything")
+  func moveActivatesExistingWindowInCurrentWorkspace() async {
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: true)
     system.setWindowIDs([7], for: 42)
-    let runtime = MacOSAppRuntime(system: system)
+    workspace.setInView([7])
 
     let result = await runtime.open(identity: makeIdentity(), mode: .move)
 
     #expect(result == .activatedExistingWindow)
     #expect(system.launchRequests().isEmpty)
-    #expect(system.moveRequests().isEmpty)
+    #expect(workspace.moveRequests().isEmpty)
+    #expect(workspace.focusRequests() == [7])
     #expect(system.activatedProcessIDs() == [42])
   }
 
-  @Test("Move mode moves windows from another space and activates the app")
-  func moveMovesWindowsFromAnotherSpace() async {
-    let system = TestMacOSAppRuntimeSystem()
+  @Test("Move mode moves windows from another workspace, then focuses one and activates the app")
+  func moveMovesWindowsFromAnotherWorkspace() async {
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: false)
     system.setWindowIDs([7, 8], for: 42)
-    let runtime = MacOSAppRuntime(system: system)
+    workspace.setInView([], [], [8, 7])
 
     let result = await runtime.open(identity: makeIdentity(), mode: .move)
 
     #expect(result == .movedToCurrentSpace)
     #expect(system.launchRequests().isEmpty)
     #expect(system.newWindowRequests().isEmpty)
-    #expect(system.moveRequests() == [[7, 8]])
+    #expect(workspace.moveRequests() == [[7, 8]])
+    #expect(workspace.focusRequests() == [8])
     #expect(system.activatedProcessIDs() == [42])
+  }
+
+  @Test("Move mode moves nothing when the current workspace cannot be read")
+  func moveFailsWhenWorkspaceIsUnknown() async {
+    system.setRunningApp(processID: 42)
+    system.setWindowIDs([7], for: 42)
+    workspace.setInView(nil)
+
+    let result = await runtime.open(identity: makeIdentity(), mode: .move)
+
+    #expect(result == .failed(reason: "could not determine the current workspace"))
+    #expect(workspace.moveRequests().isEmpty)
+    #expect(system.activatedProcessIDs().isEmpty)
   }
 
   @Test("Move mode launches when the app is running without windows")
   func moveLaunchesWhenAppHasNoWindows() async {
-    let system = TestMacOSAppRuntimeSystem()
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: false)
-    let runtime = MacOSAppRuntime(system: system)
 
     let result = await runtime.open(identity: makeIdentity(), mode: .move)
 
     #expect(result == .launched)
     #expect(system.launchRequests() == ["com.apple.safari"])
-    #expect(system.moveRequests().isEmpty)
+    #expect(workspace.moveRequests().isEmpty)
   }
 
-  @Test("Move mode fails when moving windows fails")
+  @Test("Move mode fails when the workspace rejects the move")
   func moveFailsWhenMovingWindowsFails() async {
-    let system = TestMacOSAppRuntimeSystem()
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: false)
     system.setWindowIDs([7], for: 42)
-    system.setMoveSuccess(false)
-    let runtime = MacOSAppRuntime(system: system)
+    workspace.setMoveSuccess(false)
 
     let result = await runtime.open(identity: makeIdentity(), mode: .move)
 
     #expect(result == .failed(reason: "failed to move windows to current space"))
-    #expect(system.moveRequests() == [[7]])
+    #expect(workspace.moveRequests() == [[7]])
+    #expect(system.activatedProcessIDs().isEmpty)
+  }
+
+  @Test("Move mode fails when moved windows never reach the current workspace")
+  func moveFailsWhenMovedWindowsDoNotArrive() async {
+    system.setRunningApp(processID: 42)
+    system.setWindowIDs([7], for: 42)
+
+    let result = await runtime.open(identity: makeIdentity(), mode: .move)
+
+    #expect(result == .failed(reason: "failed to move windows to current space"))
+    #expect(system.sleeps() == 10)
     #expect(system.activatedProcessIDs().isEmpty)
   }
 
   @Test("Move mode fails when activation after moving windows fails")
   func moveFailsWhenActivationAfterMoveFails() async {
-    let system = TestMacOSAppRuntimeSystem()
     system.setRunningApp(processID: 42)
-    system.setAppOnCurrentSpace(processID: 42, present: false)
     system.setWindowIDs([7], for: 42)
+    workspace.setInView([], [7])
     system.setActivationSuccess(false)
-    let runtime = MacOSAppRuntime(system: system)
 
     let result = await runtime.open(identity: makeIdentity(), mode: .move)
 
     #expect(result == .failed(reason: "failed to activate app after moving windows"))
-    #expect(system.moveRequests() == [[7]])
+    #expect(workspace.moveRequests() == [[7]])
     #expect(system.activatedProcessIDs() == [42])
+  }
+}
+
+@Suite("Workspace backend selector")
+struct WorkspaceBackendSelectorTests {
+  final class TestWindowManager: @unchecked Sendable, WindowManagerWorkspaceBackend {
+    let name: String
+    let managing: Bool
+
+    init(name: String, managing: Bool) {
+      self.name = name
+      self.managing = managing
+    }
+
+    func isManagingWindows() async -> Bool { managing }
+    func windowsInCurrentWorkspace(of app: AppWindows) async -> [AppWindow]? { [] }
+    func moveToCurrentWorkspace(_ app: AppWindows) async -> Bool { false }
+    func focus(_ window: AppWindow) async -> Bool { false }
+  }
+
+  @Test("Uses the first window manager that is managing windows")
+  func usesFirstManagingWindowManager() async {
+    let selector = WorkspaceBackendSelector(
+      fallback: TestWorkspaceBackend(),
+      windowManagers: [
+        TestWindowManager(name: "idle", managing: false),
+        TestWindowManager(name: "active", managing: true),
+        TestWindowManager(name: "later", managing: true),
+      ]
+    )
+
+    #expect(await selector.currentBackend().name == "active")
+  }
+
+  @Test("Falls back to native Spaces when no window manager is managing windows")
+  func fallsBackWhenNoWindowManagerIsActive() async {
+    let selector = WorkspaceBackendSelector(
+      fallback: TestWorkspaceBackend(),
+      windowManagers: [TestWindowManager(name: "paused", managing: false)]
+    )
+
+    #expect(await selector.currentBackend().name == "test")
   }
 }
 

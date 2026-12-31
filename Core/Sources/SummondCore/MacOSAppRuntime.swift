@@ -29,27 +29,61 @@ public struct InstalledAppResolver: AppResolver {
 
 protocol MacOSAppRuntimeSystem: Sendable {
   func runningApplication(bundleIdentifier: String) -> RunningApplicationState?
-  func hasWindowOnCurrentSpace(processID: pid_t) -> Bool
-  func windowIDsOnAnySpace(processID: pid_t) -> [CGWindowID]
+  /// The process's normal-level windows on every Space, front to back.
+  func windows(processID: pid_t) -> [AppWindow]
   func activateApplication(processID: pid_t) async -> Bool
   func launchApplication(identity: AppIdentity) async -> String?
   func openNewWindow(for identity: AppIdentity) async -> Bool
-  func moveWindowsToCurrentSpace(_ windowIDs: [CGWindowID], processID: pid_t) async -> Bool
-  func waitForWindowOnCurrentSpace(processID: pid_t) async throws -> Bool
+  func sleep(for duration: Duration) async throws
 }
 
+/// Opens apps for the configured window behaviors. The decision of what to do
+/// (launch, activate, open a new window, move windows) lives here; what "the
+/// current workspace" means comes from a `WorkspaceBackend`, chosen per
+/// request so native Spaces and window managers share one flow.
 public struct MacOSAppRuntime: AppRuntime {
+  private static let windowPollInterval = Duration.milliseconds(100)
+  // ponytail: 100 ms polling keeps a 3 s ceiling; restore AX events only if measured latency needs it.
+  private static let newWindowPollAttempts = 31
+  private static let movedWindowPollAttempts = 11
+  private static let unknownWorkspaceReason = "could not determine the current workspace"
+
   private let system: any MacOSAppRuntimeSystem
+  private let workspaces: any WorkspaceBackendSource
+  private let logger: Logger
+  private let verboseLogging: VerboseLoggingState
 
   public init(
     logger: Logger = SummondLoggers.opener,
     verboseLogging: VerboseLoggingState
   ) {
-    self.system = LiveMacOSAppRuntimeSystem(logger: logger, verboseLogging: verboseLogging)
+    let nativeSpaces = NativeSpacesBackend(
+      spaceMover: SpaceMover(logger: SummondLoggers.spaces, verboseLogging: verboseLogging),
+      logger: SummondLoggers.spaces
+    )
+    self.init(
+      system: LiveMacOSAppRuntimeSystem(logger: logger),
+      workspaces: WorkspaceBackendSelector(
+        fallback: nativeSpaces,
+        windowManagers: [
+          SpacemanBackend.live(logger: SummondLoggers.workspaces, verboseLogging: verboseLogging)
+        ]
+      ),
+      logger: logger,
+      verboseLogging: verboseLogging
+    )
   }
 
-  init(system: any MacOSAppRuntimeSystem) {
+  init(
+    system: any MacOSAppRuntimeSystem,
+    workspaces: any WorkspaceBackendSource,
+    logger: Logger = SummondLoggers.opener,
+    verboseLogging: VerboseLoggingState = VerboseLoggingState()
+  ) {
     self.system = system
+    self.workspaces = workspaces
+    self.logger = logger
+    self.verboseLogging = verboseLogging
   }
 
   public func open(identity: AppIdentity, mode: AppOpenMode) async -> OpenAppResult {
@@ -57,47 +91,92 @@ public struct MacOSAppRuntime: AppRuntime {
     case .launch:
       return await launch(identity)
     case .newWindow:
-      return await openOnCurrentSpace(identity)
+      return await openInCurrentWorkspace(identity, backend: await currentBackend())
     case .move:
-      return await moveToCurrentSpace(identity)
+      return await moveToCurrentWorkspace(identity, backend: await currentBackend())
     }
   }
 
-  private func openOnCurrentSpace(_ identity: AppIdentity) async -> OpenAppResult {
+  private func currentBackend() async -> any WorkspaceBackend {
+    let backend = await workspaces.currentBackend()
+    if verboseLogging.isEnabled {
+      logger.debug("[runtime] using '\(backend.name, privacy: .public)' workspaces")
+    }
+    return backend
+  }
+
+  private func openInCurrentWorkspace(
+    _ identity: AppIdentity,
+    backend: any WorkspaceBackend
+  ) async -> OpenAppResult {
     guard let app = runningApp(identity) else {
       return await launch(identity)
     }
 
-    if system.hasWindowOnCurrentSpace(processID: app.processID) {
-      return await activateExistingWindow(app)
+    guard let inView = await backend.windowsInCurrentWorkspace(of: windows(identity, app)) else {
+      return .failed(reason: Self.unknownWorkspaceReason)
     }
 
-    return await openNewWindowOnCurrentSpace(identity, app: app)
+    if let window = inView.first {
+      return await activate(
+        window, app: app, backend: backend, result: .activatedExistingWindow,
+        failure: "failed to activate existing window")
+    }
+
+    guard await system.openNewWindow(for: identity) else {
+      return .failed(reason: "dock menu failed")
+    }
+
+    let newWindow: AppWindow?
+    do {
+      newWindow = try await waitForWindowInCurrentWorkspace(
+        identity, app: app, backend: backend, attempts: Self.newWindowPollAttempts)
+    } catch {
+      return .failed(reason: "cancelled while waiting for new window")
+    }
+
+    guard let newWindow else {
+      return .failed(reason: "new window did not appear on current space")
+    }
+
+    return await activate(
+      newWindow, app: app, backend: backend, result: .openedNewWindow,
+      failure: "failed to activate app after opening new window")
   }
 
-  private func moveToCurrentSpace(_ identity: AppIdentity) async -> OpenAppResult {
+  private func moveToCurrentWorkspace(
+    _ identity: AppIdentity,
+    backend: any WorkspaceBackend
+  ) async -> OpenAppResult {
     guard let app = runningApp(identity) else {
       return await launch(identity)
     }
 
-    if system.hasWindowOnCurrentSpace(processID: app.processID) {
-      return await activateExistingWindow(app)
+    let appWindows = windows(identity, app)
+    guard let inView = await backend.windowsInCurrentWorkspace(of: appWindows) else {
+      return .failed(reason: Self.unknownWorkspaceReason)
     }
 
-    let windowIDs = system.windowIDsOnAnySpace(processID: app.processID)
-    guard !windowIDs.isEmpty else {
+    if let window = inView.first {
+      return await activate(
+        window, app: app, backend: backend, result: .activatedExistingWindow,
+        failure: "failed to activate existing window")
+    }
+
+    guard !appWindows.windows.isEmpty else {
       return await launch(identity)
     }
 
-    guard await system.moveWindowsToCurrentSpace(windowIDs, processID: app.processID) else {
+    guard await backend.moveToCurrentWorkspace(appWindows),
+      let movedWindow = try? await waitForWindowInCurrentWorkspace(
+        identity, app: app, backend: backend, attempts: Self.movedWindowPollAttempts)
+    else {
       return .failed(reason: "failed to move windows to current space")
     }
 
-    guard await system.activateApplication(processID: app.processID) else {
-      return .failed(reason: "failed to activate app after moving windows")
-    }
-
-    return .movedToCurrentSpace
+    return await activate(
+      movedWindow, app: app, backend: backend, result: .movedToCurrentSpace,
+      failure: "failed to activate app after moving windows")
   }
 
   private func runningApp(_ identity: AppIdentity) -> RunningApplicationState? {
@@ -111,38 +190,56 @@ public struct MacOSAppRuntime: AppRuntime {
     return app
   }
 
-  private func activateExistingWindow(_ app: RunningApplicationState) async -> OpenAppResult {
-    guard await system.activateApplication(processID: app.processID) else {
-      return .failed(reason: "failed to activate existing window")
-    }
-
-    return .activatedExistingWindow
+  private func windows(_ identity: AppIdentity, _ app: RunningApplicationState) -> AppWindows {
+    AppWindows(
+      bundleIdentifier: identity.bundleIdentifier,
+      processID: app.processID,
+      windows: system.windows(processID: app.processID)
+    )
   }
 
-  private func openNewWindowOnCurrentSpace(
-    _ identity: AppIdentity,
-    app: RunningApplicationState
+  /// Focuses `window` within its workspace, then activates the app, so
+  /// activation lands on the current workspace's window rather than one
+  /// elsewhere. Focus is best effort: the window is already in view, so a
+  /// failed focus still activates rather than leaving the shortcut dead.
+  private func activate(
+    _ window: AppWindow,
+    app: RunningApplicationState,
+    backend: any WorkspaceBackend,
+    result: OpenAppResult,
+    failure: String
   ) async -> OpenAppResult {
-    guard await system.openNewWindow(for: identity) else {
-      return .failed(reason: "dock menu failed")
-    }
-
-    let windowAppeared: Bool
-    do {
-      windowAppeared = try await system.waitForWindowOnCurrentSpace(processID: app.processID)
-    } catch {
-      return .failed(reason: "cancelled while waiting for new window")
-    }
-
-    guard windowAppeared else {
-      return .failed(reason: "new window did not appear on current space")
+    if !(await backend.focus(window)) {
+      logger.warning(
+        "[runtime] '\(backend.name, privacy: .public)' could not focus window \(window.id); activating anyway"
+      )
     }
 
     guard await system.activateApplication(processID: app.processID) else {
-      return .failed(reason: "failed to activate app after opening new window")
+      return .failed(reason: failure)
     }
 
-    return .openedNewWindow
+    return result
+  }
+
+  private func waitForWindowInCurrentWorkspace(
+    _ identity: AppIdentity,
+    app: RunningApplicationState,
+    backend: any WorkspaceBackend,
+    attempts: Int
+  ) async throws -> AppWindow? {
+    for attempt in 0..<attempts {
+      // An unreadable workspace is transient here: keep polling.
+      if let window = await backend.windowsInCurrentWorkspace(of: windows(identity, app))?.first {
+        return window
+      }
+
+      if attempt + 1 < attempts {
+        try await system.sleep(for: Self.windowPollInterval)
+      }
+    }
+
+    return nil
   }
 
   private func launch(_ identity: AppIdentity) async -> OpenAppResult {
@@ -156,18 +253,10 @@ public struct MacOSAppRuntime: AppRuntime {
 
 struct LiveMacOSAppRuntimeSystem: MacOSAppRuntimeSystem {
   private let dockMenuOpener: DockMenuOpener
-  private let spaceMover: SpaceMover?
   private let logger: Logger
-  private static let windowPollIntervalNanoseconds: UInt64 = 100_000_000
-  private static let newWindowPollAttempts = 31
-  private static let movedWindowPollAttempts = 11
 
-  init(
-    logger: Logger = SummondLoggers.opener,
-    verboseLogging: VerboseLoggingState
-  ) {
+  init(logger: Logger = SummondLoggers.opener) {
     self.dockMenuOpener = DockMenuOpener(logger: logger)
-    self.spaceMover = SpaceMover(logger: SummondLoggers.spaces, verboseLogging: verboseLogging)
     self.logger = logger
   }
 
@@ -183,6 +272,10 @@ struct LiveMacOSAppRuntimeSystem: MacOSAppRuntimeSystem {
       processID: app.processIdentifier,
       isTerminated: app.isTerminated
     )
+  }
+
+  func windows(processID: pid_t) -> [AppWindow] {
+    WindowServer.windows(ofProcess: processID)
   }
 
   func activateApplication(processID: pid_t) async -> Bool {
@@ -228,83 +321,7 @@ struct LiveMacOSAppRuntimeSystem: MacOSAppRuntimeSystem {
     await dockMenuOpener.openNewWindow(for: identity)
   }
 
-  func hasWindowOnCurrentSpace(processID: pid_t) -> Bool {
-    guard let spaceMover else {
-      return false
-    }
-
-    let windowIDs = windowIDsOnAnySpace(processID: processID)
-    return spaceMover.anyWindowOnActiveSpace(windowIDs)
-  }
-
-  func windowIDsOnAnySpace(processID: pid_t) -> [CGWindowID] {
-    // .optionAll includes windows on other spaces (they are simply off-screen);
-    // layer 0 filters out status items, overlays, and other non-standard windows.
-    let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
-    guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
-    else {
-      return []
-    }
-
-    return windowList.compactMap { Self.standardWindowID(in: $0, processID: processID) }
-  }
-
-  private static func standardWindowID(
-    in window: [String: Any],
-    processID: pid_t
-  ) -> CGWindowID? {
-    guard
-      let ownerPID = window[kCGWindowOwnerPID as String] as? NSNumber,
-      ownerPID.int32Value == processID,
-      let layer = window[kCGWindowLayer as String] as? NSNumber,
-      layer.intValue == 0,
-      let number = window[kCGWindowNumber as String] as? NSNumber,
-      let boundsDictionary = window[kCGWindowBounds as String] as? NSDictionary,
-      let bounds = CGRect(dictionaryRepresentation: boundsDictionary),
-      !bounds.isEmpty
-    else {
-      return nil
-    }
-
-    return CGWindowID(number.uint32Value)
-  }
-
-  func moveWindowsToCurrentSpace(_ windowIDs: [CGWindowID], processID: pid_t) async -> Bool {
-    guard let spaceMover else {
-      logger.warning("[runtime] SkyLight unavailable, cannot move windows between spaces")
-      return false
-    }
-
-    guard spaceMover.moveWindowsToActiveSpace(windowIDs) else {
-      return false
-    }
-
-    let appeared = try? await pollForWindowOnCurrentSpace(
-      processID: processID,
-      attempts: Self.movedWindowPollAttempts
-    )
-    return appeared ?? false
-  }
-
-  func waitForWindowOnCurrentSpace(processID: pid_t) async throws -> Bool {
-    // ponytail: 100 ms polling keeps a 3 s ceiling; restore AX events only if measured latency needs it.
-    try await pollForWindowOnCurrentSpace(
-      processID: processID,
-      attempts: Self.newWindowPollAttempts
-    )
-  }
-
-  private func pollForWindowOnCurrentSpace(processID: pid_t, attempts: Int) async throws -> Bool {
-    for attempt in 0..<attempts {
-      if hasWindowOnCurrentSpace(processID: processID) {
-        return true
-      }
-
-      if attempt + 1 < attempts {
-        try await Task.sleep(nanoseconds: Self.windowPollIntervalNanoseconds)
-      }
-    }
-
-    return false
+  func sleep(for duration: Duration) async throws {
+    try await Task.sleep(for: duration)
   }
 }

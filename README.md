@@ -112,6 +112,17 @@ this uses the bridged window-management path that works without disabling SIP.
 If the underlying functions disappear in a future macOS release, the move is
 logged as a non-fatal failure.
 
+### Window Managers
+
+Window managers that arrange windows inside native Spaces (yabai, Amethyst,
+Rectangle) need nothing special. While
+[Spaceman](https://github.com/anomalyco/spaceman) is tiling, Summond treats
+Spaceman's workspace on the current display as "the current Space": **New
+Window** opens a window there when the app has none on it, and **Move Here**
+asks Spaceman to move the app's windows to it. When Spaceman is paused or not
+running, Summond uses native Spaces again. See
+[ARCHITECTURE.md](ARCHITECTURE.md#workspace-backends).
+
 ## Menu Bar Item
 
 Enable the menu bar item from Summond. It is installed as the

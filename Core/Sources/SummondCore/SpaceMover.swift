@@ -117,29 +117,32 @@ struct SpaceMover: Sendable {
     return managedDisplayCurrentSpace(connection, display)
   }
 
-  /// Whether any of the given windows occupies the active Mission Control space
-  /// — the same space `moveWindowsToActiveSpace` targets. Unlike a CGWindowList
-  /// onscreen check this is display-aware: with "Displays have separate Spaces"
-  /// enabled, a window merely visible on another display does not count.
-  func anyWindowOnActiveSpace(_ windowIDs: [CGWindowID]) -> Bool {
+  /// The given windows that occupy the active Mission Control space — the same
+  /// space `moveWindowsToActiveSpace` targets — in their original order. Unlike
+  /// a CGWindowList onscreen check this is display-aware: with "Displays have
+  /// separate Spaces" enabled, a window merely visible on another display does
+  /// not count.
+  func windowsOnActiveSpace(_ windowIDs: [CGWindowID]) -> [CGWindowID] {
     guard !windowIDs.isEmpty else {
-      return false
+      return []
     }
 
     let connection = mainConnectionID()
     guard let active = activeSpace(connection: connection), active != 0 else {
-      return false
+      return []
     }
 
-    guard
-      let spaces = copySpacesForWindows(
-        connection, Self.allSpacesSelector, Self.windowNumberArray(windowIDs)
-      )?.takeRetainedValue() as? [NSNumber]
-    else {
-      return false
-    }
+    return windowIDs.filter { windowID in
+      guard
+        let spaces = copySpacesForWindows(
+          connection, Self.allSpacesSelector, Self.windowNumberArray([windowID])
+        )?.takeRetainedValue() as? [NSNumber]
+      else {
+        return false
+      }
 
-    return spaces.contains { $0.uint64Value == active }
+      return spaces.contains { $0.uint64Value == active }
+    }
   }
 
   private func performBridgedMove(_ windowIDs: [CGWindowID], to space: UInt64) -> Bool {

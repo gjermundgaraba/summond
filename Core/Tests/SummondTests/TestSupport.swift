@@ -80,18 +80,15 @@ final class TestAppRuntime: @unchecked Sendable, AppRuntime {
 final class TestMacOSAppRuntimeSystem: @unchecked Sendable, MacOSAppRuntimeSystem {
   private let lock = NSLock()
   private var runningApps: [String: RunningApplicationState] = [:]
-  private var appsOnCurrentSpace: Set<pid_t> = []
-  private var windowIDsByPID: [pid_t: [CGWindowID]] = [:]
-  private var waitResults: [pid_t: Bool] = [:]
-  private var waitErrors: [pid_t: Error] = [:]
+  private var windowsByPID: [pid_t: [AppWindow]] = [:]
   private var launchResults: [String: String?] = [:]
   private var activationSuccess = true
   private var newWindowSuccess = true
-  private var moveSuccess = true
+  private var sleepError: Error?
   private var launchLog: [String] = []
   private var activatedProcessIDLog: [pid_t] = []
   private var newWindowRequestLog: [String] = []
-  private var moveRequestLog: [[CGWindowID]] = []
+  private var sleepCount = 0
 
   func setRunningApp(
     bundleID: String = "com.apple.safari",
@@ -104,26 +101,9 @@ final class TestMacOSAppRuntimeSystem: @unchecked Sendable, MacOSAppRuntimeSyste
     }
   }
 
-  func setAppOnCurrentSpace(processID: pid_t, present: Bool) {
+  func setWindowIDs(_ windowIDs: [CGWindowID], for processID: pid_t) {
     lock.withLock {
-      if present {
-        appsOnCurrentSpace.insert(processID)
-      } else {
-        appsOnCurrentSpace.remove(processID)
-      }
-    }
-  }
-
-  func setWaitForWindow(processID: pid_t, result: Bool) {
-    lock.withLock {
-      waitResults[processID] = result
-      waitErrors[processID] = nil
-    }
-  }
-
-  func setWaitForWindow(processID: pid_t, error: Error) {
-    lock.withLock {
-      waitErrors[processID] = error
+      windowsByPID[processID] = windowIDs.map(makeWindow)
     }
   }
 
@@ -145,15 +125,9 @@ final class TestMacOSAppRuntimeSystem: @unchecked Sendable, MacOSAppRuntimeSyste
     }
   }
 
-  func setWindowIDs(_ windowIDs: [CGWindowID], for processID: pid_t) {
+  func setSleepError(_ error: Error) {
     lock.withLock {
-      windowIDsByPID[processID] = windowIDs
-    }
-  }
-
-  func setMoveSuccess(_ value: Bool) {
-    lock.withLock {
-      moveSuccess = value
+      sleepError = error
     }
   }
 
@@ -161,8 +135,8 @@ final class TestMacOSAppRuntimeSystem: @unchecked Sendable, MacOSAppRuntimeSyste
     lock.withLock { runningApps[bundleIdentifier] }
   }
 
-  func hasWindowOnCurrentSpace(processID: pid_t) -> Bool {
-    lock.withLock { appsOnCurrentSpace.contains(processID) }
+  func windows(processID: pid_t) -> [AppWindow] {
+    lock.withLock { windowsByPID[processID] ?? [] }
   }
 
   func activateApplication(processID: pid_t) async -> Bool {
@@ -186,27 +160,14 @@ final class TestMacOSAppRuntimeSystem: @unchecked Sendable, MacOSAppRuntimeSyste
     }
   }
 
-  func windowIDsOnAnySpace(processID: pid_t) -> [CGWindowID] {
-    lock.withLock { windowIDsByPID[processID] ?? [] }
-  }
-
-  func moveWindowsToCurrentSpace(_ windowIDs: [CGWindowID], processID: pid_t) async -> Bool {
-    lock.withLock {
-      moveRequestLog.append(windowIDs)
-      return moveSuccess
+  func sleep(for duration: Duration) async throws {
+    let error = lock.withLock { () -> Error? in
+      sleepCount += 1
+      return sleepError
     }
-  }
-
-  func waitForWindowOnCurrentSpace(processID: pid_t) async throws -> Bool {
-    let outcome = lock.withLock { () -> (Bool?, Error?) in
-      (waitResults[processID], waitErrors[processID])
-    }
-
-    if let error = outcome.1 {
+    if let error {
       throw error
     }
-
-    return outcome.0 ?? true
   }
 
   func launchRequests() -> [String] {
@@ -221,9 +182,81 @@ final class TestMacOSAppRuntimeSystem: @unchecked Sendable, MacOSAppRuntimeSyste
     lock.withLock { newWindowRequestLog }
   }
 
+  func sleeps() -> Int {
+    lock.withLock { sleepCount }
+  }
+}
+
+/// Answers "which windows are in the current workspace" from a script: each
+/// query takes the next answer, and the last answer repeats. A `nil` answer
+/// means the backend cannot tell.
+final class TestWorkspaceBackend: @unchecked Sendable, WorkspaceBackend, WorkspaceBackendSource {
+  let name = "test"
+
+  private let lock = NSLock()
+  private var inViewAnswers: [[CGWindowID]?] = [[]]
+  private var inViewQueries = 0
+  private var moveSuccess = true
+  private var focusSuccess = true
+  private var moveRequestLog: [[CGWindowID]] = []
+  private var focusRequestLog: [CGWindowID] = []
+
+  func setInView(_ answers: [CGWindowID]?...) {
+    lock.withLock {
+      inViewAnswers = answers.isEmpty ? [[]] : answers
+      inViewQueries = 0
+    }
+  }
+
+  func setMoveSuccess(_ value: Bool) {
+    lock.withLock {
+      moveSuccess = value
+    }
+  }
+
+  func setFocusSuccess(_ value: Bool) {
+    lock.withLock {
+      focusSuccess = value
+    }
+  }
+
+  func currentBackend() async -> any WorkspaceBackend {
+    self
+  }
+
+  func windowsInCurrentWorkspace(of app: AppWindows) async -> [AppWindow]? {
+    lock.withLock {
+      let answer = inViewAnswers[min(inViewQueries, inViewAnswers.count - 1)]
+      inViewQueries += 1
+      return answer?.map(makeWindow)
+    }
+  }
+
+  func moveToCurrentWorkspace(_ app: AppWindows) async -> Bool {
+    lock.withLock {
+      moveRequestLog.append(app.windows.map(\.id))
+      return moveSuccess
+    }
+  }
+
+  func focus(_ window: AppWindow) async -> Bool {
+    lock.withLock {
+      focusRequestLog.append(window.id)
+      return focusSuccess
+    }
+  }
+
   func moveRequests() -> [[CGWindowID]] {
     lock.withLock { moveRequestLog }
   }
+
+  func focusRequests() -> [CGWindowID] {
+    lock.withLock { focusRequestLog }
+  }
+}
+
+func makeWindow(_ id: CGWindowID) -> AppWindow {
+  AppWindow(id: id, frame: CGRect(x: 100, y: 100, width: 800, height: 600), isOnScreen: true)
 }
 
 struct TestAppResolver: AppResolver {
