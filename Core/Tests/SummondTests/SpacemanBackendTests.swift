@@ -270,7 +270,8 @@ final class OneShotUnixServer: @unchecked Sendable {
 
   init(path: String, reply: String) throws {
     self.path = path
-    descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+    let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+    descriptor = listener
     var address = sockaddr_un()
     address.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(path.utf8)
@@ -280,16 +281,15 @@ final class OneShotUnixServer: @unchecked Sendable {
     }
     let bound = withUnsafePointer(to: &address) {
       $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
       }
     }
-    guard descriptor >= 0, bound == 0, listen(descriptor, 1) == 0 else {
+    guard listener >= 0, bound == 0, listen(listener, 1) == 0 else {
       throw SetupFailed()
     }
 
-    let descriptor = descriptor
     Thread.detachNewThread { [self] in
-      let connection = accept(descriptor, nil, nil)
+      let connection = accept(listener, nil, nil)
       guard connection >= 0 else {
         done.signal()
         return
