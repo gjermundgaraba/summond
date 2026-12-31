@@ -270,12 +270,11 @@ tags such as `v1.1`, then publishes `Summond.dmg`, `Summond.zip`, and
 Before publishing, maintainers can run the workflow manually from the Actions
 tab. A manual run signs and notarizes the same artifacts, then uploads them as a
 seven-day workflow artifact without creating a tag or GitHub Release. Manual
-runs must use `main` and require approval from the `release` environment's
-reviewer.
+runs must use `main`.
 
-1. Create a protected GitHub environment named `release`. Allow deployments
-   from `main` and tags matching `v*`, and add a required reviewer before
-   storing credentials.
+1. Create a GitHub environment named `release` and limit deployments to
+   `main` and tags matching `v*`, so only protected code can reach the signing
+   credentials. Releases run without a manual approval step.
 2. Add environment variable `APPLE_TEAM_ID` with the 10-character Developer
    Team ID.
 3. Add these environment secrets:
